@@ -1066,7 +1066,7 @@ The one rule the design must keep: the CPU must finish with one buffer before th
 3. Play it back and time it: it must also take about 10 s. Whistle a steady note while recording, then compare the note of the playback with a phone tuner; a lower note means the playback runs slow.
 
 :::tip[Instrument it]
-This is exactly the machinery a real vibration monitor needs. Bearing and gear faults live in the kilohertz range, and catching them means sampling an accelerometer fast and continuously without dropping a window, which is what DMA ping-pong buffering gives you: one buffer fills from the ADC while the other is processed or flushed to flash. Stream an ADXL1002 or a digital accelerometer through this pipeline, run an FFT, and a Pico becomes a condition monitor that [reports the spectrum](https://siliconwit.io) the moment a fault tone rises.
+This is exactly the machinery a real vibration monitor needs. Bearing and gear faults live in the kilohertz range, and catching them means sampling an accelerometer fast and continuously without dropping a window, which is what DMA ping-pong buffering gives you: one buffer fills from the ADC while the other is processed or flushed to flash. Stream an ADXL1002 or a digital accelerometer through this pipeline, run an FFT, and a Pico becomes a condition monitor that reports the spectrum the moment a fault tone rises: over MQTT to a broker you run, or to [siliconwit.io](https://siliconwit.io), our monitoring service, which keeps the record and sends the alert; it works with any MQTT client.
 :::
 
 ## Experiments
