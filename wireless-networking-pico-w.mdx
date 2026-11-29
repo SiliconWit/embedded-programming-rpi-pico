@@ -1048,7 +1048,7 @@ import time
 import machine
 import ubinascii
 
-BROKER = "test.mosquitto.org"   # A public test broker: no login, no privacy
+BROKER = "192.168.1.10"         # your computer running Mosquitto (see below)
 PORT = 1883
 # A broker drops a client when another one connects with the same ID,
 # so make the ID unique to this board
@@ -1084,12 +1084,70 @@ def mqtt_publish_state(client, color, pattern):
     client.publish(TOPIC_PUB, payload)
 ```
 
-You can test this with the public test broker `test.mosquitto.org` on port 1883, which needs no login: anybody can read and write every topic on it, so send nothing private. Open a second MQTT client on your computer (MQTTX or mosquitto_sub), subscribe to `pico/neopixel/state`, and watch the messages arrive when the Pico W publishes its LED state. Other people use the same broker, so put something of your own in the topic names. [SiliconWit.io](https://mqtt.siliconwit.io/), our monitoring service, also accepts MQTT from devices, but over TLS with a token for each device and with its own topic names (telemetry on `d/<device id>/t`), so the connection settings and topics of this example would have to change to use it.
+Test it first with a broker on your own computer, on the same Wi-Fi as the Pico W. Install Mosquitto (`sudo apt install mosquitto mosquitto-clients` on Linux, or the installer from mosquitto.org on Windows and macOS) and let it accept your local network: put `listener 1883` and `allow_anonymous true` in its configuration file, restart it, and set `BROKER` to your computer's IP address. Then, in a terminal, subscribe to the state topic and watch the messages arrive when the Pico W publishes:
+
+```bash
+mosquitto_sub -h 192.168.1.10 -t 'pico/neopixel/#' -v
+mosquitto_pub -h 192.168.1.10 -t pico/neopixel/command -m '{"r": 0, "g": 80, "b": 255}'
+```
+
+This broker has no passwords and no encryption, which is fine on your own desk and wrong anywhere else.
+
+### Sending It to SiliconWit.io
+
+To watch the board from anywhere, with history, alerts and a control screen, send it to [SiliconWit.io](https://siliconwit.io), our monitoring service. Add a device there and copy its Device ID and token. The changes from the example above are all in the connection and the topics:
+
+- TLS on port 8883, checked against the ISRG Root X1 certificate. Download it in DER form from letsencrypt.org/certificates (`isrg-root-x1.der`) and copy it to the board with `mpremote cp isrg-root-x1.der :`.
+- The Device ID is the client ID and the user name, and the token is the password.
+- Readings go to `d/<device id>/t` as one JSON object, at most one per data interval you set on the device page.
+- Commands you add on the device page (for example a colour or a pattern) arrive on `d/<device id>/c` as `{"command": ..., "value": ..., "session": ...}`. The board answers on `d/<device id>/k/<session>`, so the dashboard can show that the command ran.
+
+```python title="mqtt_siliconwit.py"
+import ssl
+from umqtt.simple import MQTTClient
+import ujson as json
+
+DEVICE_ID = "SWD-XXXXXX"          # from the device page
+TOKEN = "your-device-token"       # keep it out of shared code
+BROKER = "mqtt.siliconwit.io"
+TOPIC_T = "d/%s/t" % DEVICE_ID
+TOPIC_C = "d/%s/c" % DEVICE_ID
+
+def tls_context():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    with open("isrg-root-x1.der", "rb") as f:
+        ctx.load_verify_locations(cadata=f.read())
+    return ctx
+
+def on_command(topic, msg):
+    cmd = json.loads(msg)
+    ok = True
+    if cmd.get("command") == "pattern":
+        print("New pattern:", cmd.get("value"))   # update the shared state here
+    else:
+        ok = False
+    reply = {"status": "ok"} if ok else {"status": "error", "message": "unknown command"}
+    if cmd.get("session"):
+        client.publish("d/%s/k/%s" % (DEVICE_ID, cmd["session"]), json.dumps(reply))
+
+client = MQTTClient(DEVICE_ID, BROKER, port=8883, user=DEVICE_ID, password=TOKEN,
+                    keepalive=60, ssl=tls_context())
+client.set_callback(on_command)
+client.connect()
+client.subscribe(TOPIC_C, qos=1)
+
+def publish_state(color, pattern):
+    client.publish(TOPIC_T, json.dumps({"r": color[0], "g": color[1], "b": color[2],
+                                        "pattern": pattern}), qos=1)
+```
+
+The `ssl=` argument takes an `SSLContext` in MicroPython 1.22 and later. Do not set a last will: the service shows a silent device as offline by itself. Any MQTT broker works the same way, so the code above also fits a Mosquitto of your own with TLS.
 
 :::caution[Published does not mean received]
 `client.publish()` returns when the bytes have left the board. At the default level (QoS 0) nobody confirms them. If the broker or the path to it fails, the message is lost and your program is not told. For a message that must arrive, publish with `qos=1`, which waits for the broker's confirmation, or send the present state again at intervals.
 
-Commands that come in have the same weakness: one can arrive late, twice or never. On an open test broker, anybody can also read your topic and send to it. So a remote command may change a color, but it must never be what keeps a device safe. Limits and fast control stay in the firmware. The network is for oversight, alerts and records.
+Commands that come in have the same weakness: one can arrive late, twice or never. On a broker with no passwords, anybody on the network can also read your topic and send to it. So a remote command may change a color, but it must never be what keeps a device safe. Limits and fast control stay in the firmware. The network is for oversight, alerts and records.
 :::
 
 To add MQTT to the main project, write a third coroutine that calls `client.check_msg()` at intervals. This call looks for a message and returns at once if there is none:
