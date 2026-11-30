@@ -706,33 +706,211 @@ A C extension module lets you mix the two: the program in MicroPython, and in C 
 
 PIO programs give the same result from both languages, because the PIO hardware runs by itself once started: a WS2812B driver written with `@rp2.asm_pio` makes the same pulses as the `.pio` file built with the C SDK. Python is slower only in feeding it data.
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-<Card title="Experiment 1: I2C Sensor Integration" icon="rocket">
-Connect an I2C sensor (such as a BMP280 pressure/temperature sensor or an SSD1306 OLED display) to GP4 (SDA) and GP5 (SCL). Start the bus with `machine.I2C(0, sda=Pin(4), scl=Pin(5), freq=400000)` and look for devices with `i2c.scan()`. Write a driver class that reads the sensor and shows its data beside the potentiometer and temperature readings.
-</Card>
+The exercises use this lesson's numbers: `read_u16()` stretches the 12-bit ADC result to 16 bits, one ADC reading takes about 56 µs in MicroPython and 2 µs in C, and garbage collection can stop a Python program for a few milliseconds. An answer box takes hex (0x...) or decimal.
 
-<Card title="Experiment 2: Flash Data Logger" icon="rocket">
-Log timestamped ADC readings to a CSV file on the Pico's flash, opened with `f = open("log.csv", "a")`, and add a button on GP14 that starts and stops logging. Mind flash wear: collect readings in a buffer and write them now and then, not one sample at a time.
-</Card>
+### Exercise 1: What `read_u16()` really returns
 
-<Card title="Experiment 3: Interactive REPL Menu" icon="rocket">
-Build a menu of single-character commands at the REPL: `f` to change the PWM frequency, `d` to set a duty cycle, `t` to print the temperature, `b` to run the ADC benchmark, `q` to quit. Check for input with `sys.stdin.read(1)` and `select.poll()`, so the main loop never stops to wait.
-</Card>
+A conveyor speed box uses the lesson's MicroPython dimmer: a knob on GP26 and `led_pwm.duty_u16(pot.read_u16())` drive the speed signal. A technician logs the numbers and sees that they never change by 1, and that the middle of the knob reads 32,776, not 32,768.
 
-<Card title="Experiment 4: PIO Frequency Counter" icon="rocket">
-Count rising edges on an input pin over a fixed window with PIO: one state machine makes a gate signal (high for exactly 1 second, then an IRQ), and a second counts pulses while the gate is open. This measures frequencies from a few Hz to several MHz with cycle-exact accuracy.
-</Card>
-</CardGrid>
+```text title="Exercise 1: 12 bits to 16 bits"
+ raw (12 bits)   rrrr rrrr rrrr
+ << 4            rrrr rrrr rrrr 0000
+ >> 8                           rrrr
+ ┌───────────────────────────────────┐
+ │ read_u16 = (raw << 4) | (raw >> 8)│
+ └───────────────────────────────────┘
+```
+
+**Given:**
+- MicroPython on the RP2040: `read_u16()` = `(raw << 4) | (raw >> 8)`, where raw is the 12-bit result
+- Raw readings: 2,048 (the middle) and 876
+
+**Find:** `read_u16()` for raw 2,048 and for raw 876, the number of different values it can return, and the change of `read_u16()` between two neighbouring raw values.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Raw 2,048.** $2{,}048 \times 16 = 32{,}768$; $2{,}048 >> 8 = 8$; together $32{,}768 + 8 = 32{,}776$ = 0x8008. The top 4 bits copied into the bottom 4 make 4,095 give 65,535, full scale. ✅
+
+2. **Raw 876.** $876 \times 16 = 14{,}016$; $876 >> 8 = 3$: 14,019 = 0x36C3. ✅
+
+3. **Different values.** Still only 4,096, one for each raw value: the 16 bits hold 12 bits of information. ✅
+
+4. **Neighbouring values.** They differ by 16 (and by 17 where the top 4 bits change). So the speed signal moves in steps of $16 / 65{,}536 = 0.024$ percent, the resolution of the ADC and no finer. ✅
+
+5. **The code.** To work with the true 12-bit reading:
+
+   ```python
+   raw = pot.read_u16() >> 4      # 0 to 4095, as adc_read() in C
+   volts = raw * 3.3 / 4096
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="32776" data-tol="0.5" data-label="read_u16() for raw 2,048 (hex is fine)" /> <span data-check="14019" data-tol="0.5" data-label="read_u16() for raw 876 (hex is fine)" /> <span data-check="4096" data-tol="0" data-label="Different values" /> <span data-check="16" data-tol="0" data-label="Step between neighbouring raw values" /> A 16-bit number is not a 16-bit measurement: the effective resolution is still that of the ADC. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: An energy logger on the Pico's own flash
+
+A small energy logger in a workshop writes one line a second to `log.csv` on the Pico's filesystem: a time stamp, the current in amperes and the chip temperature. The owner wants to collect the file once a quarter, every 90 days.
+
+```text title="Exercise 2: one line"
+ ┌──────────┬─┬─────┬─┬────┬──┐
+ │1764512400│,│2.481│,│34.6│\n│
+ └──────────┴─┴─────┴─┴────┴──┘
+   time       amps    °C
+```
+
+**Given:**
+- One line: `1764512400,2.481,34.6` and a line feed, 22 bytes
+- Free space on the filesystem: 1,408 KB = 1,441,792 bytes (as `os.statvfs('/')` shows on a new board)
+- Flash block: 4,096 bytes
+
+**Find:** the bytes a day at one line a second, the days until the flash is full, the longest interval that lasts 90 days, and the lines in one 4 KB block.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Bytes a day.** $22 \times 86{,}400 = 1{,}900{,}800$ bytes. ✅
+
+2. **Days until full.** $1{,}441{,}792 / 1{,}900{,}800 = 0.76$ days: the flash is full in 18 hours. ✅
+
+3. **Interval for 90 days.** $90 \times 86{,}400 \times 22 / 1{,}441{,}792 = 118.7$ s. Log every 120 s (2 minutes), and leave a margin for the filesystem's own data. ✅
+
+4. **Lines in a block.** $4{,}096 / 22 = 186$ lines. ✅
+
+5. **The code.** Keep lines in RAM and write a block's worth at once; a write of one line at a time wears the flash and costs time on every line:
+
+   ```python
+   buf = []
+   while True:
+       buf.append("{},{:.3f},{:.1f}\n".format(time.time(), amps(), temp()))
+       if len(buf) >= 186:
+           with open("log.csv", "a") as f:
+               f.write("".join(buf))
+           buf = []
+       time.sleep(120)
+   ```
+   At 120 s, 186 lines are 6.2 hours, so a power cut loses at most 6 hours. Write more often if that matters more than wear. ✅
+
+6. **Answer and check.** <span data-check="1900800" data-unit="bytes" data-label="Bytes a day at one line a second" /> <span data-check="0.76" data-unit="days" data-label="Days until full" /> <span data-check="118.7" data-unit="s" data-label="Longest interval for 90 days" /> <span data-check="186" data-tol="0" data-label="Lines in a 4 KB block" /> Rate times line length, against the free space, decides the interval before any code is written. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A pressure sensor on I2C
+
+The logger gets a BMP280 pressure and temperature sensor on I2C0 (GP4 and GP5). Each reading is one `i2c.readfrom_mem(0x76, 0xF7, 6)`: the Pico writes the address and the register, then reads 6 bytes after a repeated start. The engineer compares 100 kHz with 400 kHz.
+
+```text title="Exercise 3: one reading on the bus"
+ ┌─┬────────┬───────┬──┬────────┬────────┬─┐
+ │S│addr + W│reg F7 │Sr│addr + R│6 bytes │P│
+ └─┴────────┴───────┴──┴────────┴────────┴─┘
+```
+
+**Given:**
+- 9 clock periods a byte (8 bits and the acknowledge); count start, repeated start and stop as one period each
+- The Python call itself adds 120 µs (measured)
+
+**Find:** the bus time of one reading at 100 kHz and at 400 kHz, the total time of one reading at 400 kHz, and the most readings a second at 400 kHz.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Clock periods.** Bytes: address, register, address, and 6 data bytes, 9 bytes of 9 periods: 81. With S, Sr and P: 84 periods. ✅
+
+2. **100 kHz.** $84 \times 10$ µs = 840 µs. ✅
+
+3. **400 kHz.** $84 \times 2.5$ µs = 210 µs. ✅
+
+4. **Total at 400 kHz.** $210 + 120 = 330$ µs. The Python call now costs more than a third of the time; at 100 kHz it was an eighth. ✅
+
+5. **Most readings a second.** $1 / 330 \text{ µs} = 3{,}030$ a second, far more than the sensor gives: the BMP280 needs several milliseconds for each new result. ✅
+
+6. **The code.**
+
+   ```python
+   from machine import I2C, Pin
+   i2c = I2C(0, sda=Pin(4), scl=Pin(5), freq=400_000)
+   raw = i2c.readfrom_mem(0x76, 0xF7, 6)     # pressure 3 bytes, temperature 3 bytes
+   p = (raw[0] << 12) | (raw[1] << 4) | (raw[2] >> 4)
+   t = (raw[3] << 12) | (raw[4] << 4) | (raw[5] >> 4)
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="840" data-unit="µs" data-label="Bus time at 100 kHz" /> <span data-check="210" data-unit="µs" data-label="Bus time at 400 kHz" /> <span data-check="330" data-unit="µs" data-label="Total time at 400 kHz" /> <span data-check="3030" data-unit="readings/s" data-label="Most readings a second" /> At one reading a second the bus is busy under 0.1 percent of the time at either speed; 400 kHz matters only with many devices or fast reads. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A 1 kHz control loop in Python or in C
+
+A small heater controller reads four thermocouple amplifiers on the ADC and computes a PID output 1,000 times a second. The prototype is in MicroPython, and the engineer must decide whether it can stay there or needs a C module.
+
+```text title="Exercise 4: one control period"
+ ├──────── 1 ms ─────────┤
+ ┌─────────┬───────┐
+ │ 4 reads │ PID   │ free│
+ └─────────┴───────┘
+```
+
+**Given:**
+- One ADC reading: 55.6 µs in MicroPython, 2.08 µs in C
+- PID and output: 400 µs in MicroPython, 40 µs in C (measured)
+- 1 ms period; a garbage collection pause of up to 3 ms
+
+**Find:** the time of one pass in MicroPython, the load in MicroPython and in C, and the periods lost in one garbage collection pause.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One pass in MicroPython.** $4 \times 55.6 + 400 = 622.4$ µs. ✅
+
+2. **Load.** $622.4 / 1{,}000 = 62.2$ percent in MicroPython; in C $4 \times 2.08 + 40 = 48.3$ µs, 4.8 percent. ✅
+
+3. **Garbage collection.** A pause of 3 ms takes 3 whole periods: three outputs come late or not at all. ✅
+
+4. **The decision.** A heater changes in seconds, so three lost periods do no harm, and 62 percent load fits: the loop may stay in MicroPython, with `gc.collect()` called at a quiet moment of each period so the pauses stay short. A motor current loop at 1 kHz could not accept three lost periods: move the PID into a C module, or into C on the second core.
+
+   ```python
+   import gc
+   gc.disable()
+   while True:
+       t0 = time.ticks_us()
+       control_step()                 # 622 us
+       gc.collect()                   # short, because it runs every period
+       while time.ticks_diff(time.ticks_us(), t0) < 1000:
+           pass
+   ```
+   Measure the time of `gc.collect()` on your board: if a pass plus it stays under 1 ms, no period is lost. ✅
+
+5. **Answer and check.** <span data-check="622.4" data-unit="µs" data-label="One pass in MicroPython" /> <span data-check="62.2" data-unit="%" data-label="Load in MicroPython" /> <span data-check="4.8" data-unit="%" data-label="Load in C" /> <span data-check="3" data-tol="0" data-label="Periods lost in a 3 ms pause" /> Speed decides whether the work fits; evenness decides whether the plant can accept a late period. ✅
+
+</Steps>
+
+</details>
 
 ## Summary
 
 - MicroPython puts an interpreter on the board. You send it text, so a change takes seconds and needs no build.
-- The price is speed, memory and evenness: about 27 times slower on the ADC loop, about 650 KB of flash, and short pauses for garbage collection.
+- The price is speed, memory and evenness: about 27 times slower on the ADC loop, about 320 KB of flash for the interpreter, and short pauses for garbage collection.
 - The `machine` and `rp2` modules reach the same hardware as the C SDK.
 - Exact timing comes from hardware, not from the language: a PIO program makes the same pulses when Python starts it.
 - Measure first. Then move only the slow function to a C extension module.
