@@ -494,10 +494,201 @@ With a multimeter:
 <InArticleAd />
 
 
-1. Add a second LED on GP14 (slice 7, channel A). It shares the slice with GP15, so both LEDs run at the same frequency. Give it the inverse duty cycle (`PWM_WRAP - pwm_level`) so that one LED brightens while the other dims.
-2. Make a "breathing" LED that ignores the potentiometer: a loop ramps the duty cycle from 0 to full and back, in small steps with short delays. Compare a linear and an exponential ramp (the eye senses brightness logarithmically, so the exponential one looks smoother).
-3. Average the ADC: take 16 consecutive readings of channel 0, sum them, and divide by 16 before mapping to PWM. Compare how steady the serial output is with and without averaging, mainly with the knob near the middle.
-4. Log the temperature once per second, apart from the 5 Hz ADC loop. Track the minimum and maximum since power-on, and every 10 seconds print a line with the current, minimum and maximum temperatures.
+The exercises use this lesson's rules: the PWM frequency is $f_{sys} / (\text{divider} \times (\text{wrap} + 1))$ with $f_{sys}$ = 125 MHz, the divider takes whole sixteenths from 1 to almost 256, one ADC count is 3.3 V / 4096, and the chip sensor gives $T = 27 - (V - 0.706) / 0.001721$.
+
+### Exercise 1: A cabinet fan at 25 kHz
+
+A control cabinet gets a 4-wire 12 V fan. Its PWM input expects 25 kHz, and the fan should run at 40 percent duty until the cabinet warms up. The Pico drives the PWM wire through a small transistor. The dimmer LED stays on GP15 at 1 kHz, and the free pins near it are GP14 and GP16.
+
+```text title="Exercise 1: counter and output"
+ wrap ─ ─ /│ ─ ─ ─ /│ ─ ─
+         / │      / │
+ level ─/─ │ ─ ─ /─ │ ─ ─
+       /   │    /   │
+ out  ─┐   ┌────┐   ┌──
+       └───┘    └───┘
+```
+
+**Given:**
+- $f_{sys}$ = 125 MHz; fan PWM 25 kHz; duty 40 percent
+- The LED on GP15 (slice 7, output B) must stay at 1 kHz
+- GP14 is slice 7, output A; GP16 is slice 0, output A
+
+**Find:** the divider and wrap, the level for 40 percent, the duty resolution in bits, and the pin for the fan.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Counts in one period.** $125{,}000{,}000 / 25{,}000 = 5{,}000$ counts. That fits in 16 bits, so the divider is 1 and wrap = 4,999. ✅
+
+2. **Level.** $0.40 \times 5{,}000 = 2{,}000$: the pin is high for 16 µs of each 40 µs period. ✅
+
+3. **Resolution.** 5,000 steps, $\log_2 5{,}000 = 12.3$ bits, far finer than a fan needs. ✅
+
+4. **The pin.** GP14 shares slice 7 with the LED: one counter, one wrap. Setting wrap 4,999 for the fan would move the LED to 25 kHz too. GP16 has slice 0 to itself, so the fan goes there. ✅
+
+5. **The code.**
+
+   ```c
+   gpio_set_function(16, GPIO_FUNC_PWM);
+   uint fan = pwm_gpio_to_slice_num(16);      /* slice 0 */
+   pwm_set_clkdiv(fan, 1.0f);
+   pwm_set_wrap(fan, 4999);
+   pwm_set_chan_level(fan, PWM_CHAN_A, 2000);  /* 40 % */
+   pwm_set_enabled(fan, true);
+   ```
+   On a Pico 2 at 150 MHz the same 25 kHz needs wrap 5,999 and level 2,400. ✅
+
+6. **Answer and check.** <span data-check="4999" data-tol="0" data-label="Wrap" /> <span data-check="2000" data-tol="0" data-label="Level for 40 percent" /> <span data-check="12.3" data-unit="bits" data-tol="0.05" data-label="Resolution" /> The two outputs of a slice share their frequency; give a load with its own frequency its own slice. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: An air damper with a 1 µs count
+
+An air duct damper is moved by a servo-type actuator: a 1.0 ms pulse closes it (0 degrees) and a 2.0 ms pulse opens it fully (90 degrees), one pulse every 20 ms. The lesson's servo setting (divider 38.125, wrap 65,535) works but counts in steps of 305 ns, so every angle needs a long calculation. A count of exactly 1 µs would make the level equal to the pulse in microseconds.
+
+**Given:**
+- $f_{sys}$ = 125 MHz; period 20 ms (50 Hz)
+- Divider: 1 to almost 256 in steps of 1/16
+- Damper: 1,000 µs for 0 degrees, 2,000 µs for 90 degrees, a straight line between
+
+**Find:** the divider for a 1 µs count, the wrap, the level for 35 degrees, and the angle of one count.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Divider.** A 1 µs count needs a 1 MHz counter: $125 / 1 = 125$. It is a whole number below 256, so it is exact. ✅
+
+2. **Wrap.** 20 ms is 20,000 counts: wrap = 19,999, which fits in 16 bits. The frequency is $125{,}000{,}000 / (125 \times 20{,}000) = 50.000$ Hz. ✅
+
+3. **Level for 35 degrees.** Pulse $= 1{,}000 + 35/90 \times 1{,}000 = 1{,}388.9$ µs, so the level is 1,389. ✅
+
+4. **One count.** 1,000 counts cover 90 degrees: 0.09 degrees a count. The lesson's setting gives $1{,}000 / 0.305 = 3{,}279$ counts for the same range, finer, but no damper can use steps that small. ✅
+
+5. **The code.**
+
+   ```c
+   pwm_set_clkdiv(slice, 125.0f);
+   pwm_set_wrap(slice, 19999);
+
+   void damper_set(float deg)                  /* 0 to 90 */
+   {
+       uint16_t us = 1000 + (uint16_t)(deg * 1000.0f / 90.0f + 0.5f);
+       pwm_set_chan_level(slice, chan, us);    /* level = microseconds */
+   }
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="125" data-tol="0" data-label="Divider" /> <span data-check="19999" data-tol="0" data-label="Wrap" /> <span data-check="1389" data-tol="1" data-label="Level for 35 degrees" /> <span data-check="0.09" data-unit="degrees" data-tol="0.001" data-label="Angle of one count" /> Pick the divider that makes one count a round unit, and the code reads like the actuator's data sheet. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Cabinet temperature from the chip sensor
+
+A sensor node in a pump room reads its own chip temperature to log the inside of its box. The firmware uses the lesson's code with 3.3 V as the reference, but a meter shows 3.28 V on the 3V3 pin. One reading gives 860.
+
+```text title="Exercise 3: sensor voltage against temperature"
+ V   │ .
+0.706│- - -.
+     │       .
+     │         .   falls 1.721 mV
+     │           .   per degree
+     └─────┼───────── T
+          27
+```
+
+**Given:**
+- Raw reading 860; the code uses 3.3 V; the real 3V3 is 3.28 V
+- $T = 27 - (V - 0.706) / 0.001721$
+- One reading is good to about 8 mV (8.7 effective bits); the average of $N$ readings has $1/\sqrt{N}$ of the random noise
+
+**Find:** the temperature the code prints, the true chip temperature, the degrees in one ADC count, and the smallest power of two of readings to average for noise under 1 degree C.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Printed temperature.** $V = 860 \times 3.3 / 4096 = 0.6929$ V, so $T = 27 - (0.6929 - 0.706)/0.001721 = 34.6$ degrees C. ✅
+
+2. **True temperature.** With the real reference, $V = 860 \times 3.28 / 4096 = 0.6887$ V and $T = 37.1$ degrees C. A supply 20 mV low makes the log read 2.4 degrees cold. ✅
+
+3. **Degrees in one count.** $0.806 \text{ mV} / 1.721 \text{ mV} = 0.468$ degrees C a count. ✅
+
+4. **Noise of one reading.** About 8 mV, $7.94 / 1.721 = 4.6$ degrees C. To bring it under 1 degree: $N \ge 4.6^2 = 21.3$, so 32 readings, which give 0.82 degrees C. At about 2 µs a reading the 32 take 64 µs. ✅
+
+5. **The code.**
+
+   ```c
+   #define VREF 3.28f                 /* measured on this board */
+   uint32_t sum = 0;
+   for (int i = 0; i < 32; i++) sum += adc_read();
+   float v = (sum / 32.0f) * VREF / 4096.0f;
+   float t = 27.0f - (v - 0.706f) / 0.001721f;
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="34.6" data-unit="°C" data-label="Printed temperature" /> <span data-check="37.1" data-unit="°C" data-label="True chip temperature" /> <span data-check="0.468" data-unit="°C" data-label="Degrees in one count" /> <span data-check="32" data-tol="0" data-label="Readings to average" /> Averaging removes noise but not the reference error: measure 3V3 once and put it in the code. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A backup battery monitor
+
+The same node runs from a 12 V lead-acid backup battery when the mains fails. A divider of 100 kΩ and 22 kΩ brings the battery down to GP27 (ADC1), with 100 nF from GP27 to GND to steady the reading. A charging battery can reach 14.4 V, and the pin must stay below 3.3 V.
+
+```text title="Exercise 4: the divider"
+ BAT+ ──[100k]──┬──── GP27 (ADC1)
+                │
+              [22k]  ═╪═ 100 nF
+                │      │
+ GND ───────────┴──────┘
+```
+
+**Given:**
+- R1 = 100 kΩ (top), R2 = 22 kΩ (bottom); reference 3.3 V; 12 bits
+- Battery from 11.8 V (flat) to 14.4 V (charging)
+- A reading of 3,030
+
+**Find:** the pin voltage at 14.4 V, the battery voltage of one count, the current the divider takes from the battery at 12.6 V, and the battery voltage for the reading 3,030.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Divider ratio.** $22 / (100 + 22) = 0.1803$. ✅
+
+2. **Pin at 14.4 V.** $14.4 \times 0.1803 = 2.60$ V, safely below 3.3 V. ✅
+
+3. **One count.** $0.806 \text{ mV} / 0.1803 = 4.47$ mV of battery voltage a count. ✅
+
+4. **Divider current.** $12.6 / 122{,}000 = 103$ µA, about 0.9 Ah a year from the battery: small, but not zero. ✅
+
+5. **Reading 3,030.** $3{,}030 \times 3.3 / 4096 = 2.441$ V at the pin, $2.441 / 0.1803 = 13.54$ V: the battery is charging. ✅
+
+6. **The code.**
+
+   ```c
+   adc_select_input(1);                        /* GP27 */
+   float vbat = adc_read() * 3.3f / 4096.0f * (122.0f / 22.0f);
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="2.60" data-unit="V" data-label="Pin voltage at 14.4 V" /> <span data-check="4.47" data-unit="mV" data-label="Battery voltage of one count" /> <span data-check="103" data-unit="µA" data-label="Divider current at 12.6 V" /> <span data-check="13.54" data-unit="V" data-label="Battery voltage for 3,030" /> The divider is 18 kΩ seen from the pin, too high for a fast ADC sample on its own; the 100 nF capacitor gives the ADC a low source. It also makes the reading slow, which costs nothing here: a battery voltage changes over minutes. ✅
+
+</Steps>
+
+</details>
 
 ## Summary
 
