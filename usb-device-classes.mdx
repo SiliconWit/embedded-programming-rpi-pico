@@ -915,18 +915,211 @@ Once the firmware is flashed, verify that the gamepad works on your operating sy
 | Buttons always pressed | Pull-up not enabled | Check that `gpio_pull_up()` is called, and buttons wire to GND (not VCC) |
 | CDC port not visible | OS driver issue | On Linux, check that the `cdc_acm` kernel module is loaded |
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-1. **Add a hat switch (D-pad).** Wire four more buttons and add a `uint8_t hat` field to the report struct. A hat switch reports a direction: 0 to 7 for the eight compass directions, or 0x0F for centered. In the report descriptor add `Usage (Hat Switch)` with logical min 0, max 7, and a null state for centered.
+The exercises use this lesson's numbers: a full-speed device, the host polls the HID endpoint every 8 ms, one report is 3 bytes, and an interrupt endpoint can carry at most 64 bytes in each 1 ms frame. An answer box takes hex (0x...) or decimal.
 
-2. **Add more analog axes.** Connect a second joystick module to GP28 (ADC2), and use the joystick button pin as ADC input for a third axis, for Rx and Ry (rotation axes). Add Usage 0x33 (Rx) and 0x34 (Ry) to the HID report descriptor: the gamepad becomes a dual-stick controller.
+### Exercise 1: A jog pendant for a test rig
 
-3. **Add force feedback output.** Connect a small vibration motor through a transistor to a PWM-capable GPIO. Add an Output report to the HID descriptor with a usage from the Physical Interface Device (PID) usage page. Implement `tud_hid_set_report_cb()` to read the host's rumble commands and drive the motor PWM accordingly.
+The gamepad becomes a jog pendant for a small linear test rig: the operator holds a button to move the carriage and lets go to stop it. The operator asks how long the rig takes to see a release. The firmware now debounces each button: a change counts after three equal reads, 1 ms apart.
 
-4. **Implement button debouncing.** The firmware reads the buttons with no debounce filter. Accept a change only after a button has kept the same state for three consecutive reads at 1 ms intervals, and compare the behaviour before and after, especially with cheap tactile switches that bounce a lot.
+```text title="Exercise 1: from button to host"
+ release ┐
+         └─ debounce 3 ms ─┐
+                           report waits
+ polls │       │       │       │  8 ms
+```
+
+**Given:**
+- Endpoint interval 8 ms (and 1 ms as an option); report 3 bytes
+- Debounce: up to 3 ms after the change
+- Full speed: at most 64 bytes per frame of 1 ms on one interrupt endpoint
+
+**Find:** the report rate, the bytes a second, the share of what the endpoint could carry, and the longest delay from a release to the host with an 8 ms and with a 1 ms interval.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Report rate.** One report a poll: $1{,}000 / 8 = 125$ reports a second. ✅
+
+2. **Bytes a second.** $3 \times 125 = 375$ bytes a second. ✅
+
+3. **Share of the endpoint.** The endpoint could carry $64 \times 1{,}000 = 64{,}000$ bytes a second: $375 / 64{,}000 = 0.59$ percent. The bus is not the limit; the poll interval is. ✅
+
+4. **Longest delay, 8 ms.** The debounce takes up to 3 ms; the new report may then have just missed a poll and waits up to 8 ms: $3 + 8 = 11$ ms, plus the host's own software. ✅
+
+5. **Longest delay, 1 ms.** $3 + 1 = 4$ ms. The last parameter of `TUD_HID_DESCRIPTOR` sets it:
+
+   ```c
+   TUD_HID_DESCRIPTOR(ITF_NUM_HID, 5, HID_ITF_PROTOCOL_NONE,
+                      sizeof(desc_hid_report), EPNUM_HID,
+                      CFG_TUD_HID_EP_BUFSIZE, 1)   /* poll every 1 ms */
+   ```
+   The report rate rises to 1,000 a second, still only 4.7 percent of the endpoint. ✅
+
+6. **Answer and check.** <span data-check="125" data-unit="reports/s" data-label="Report rate" /> <span data-check="375" data-unit="bytes/s" data-label="Bytes a second" /> <span data-check="0.59" data-unit="%" data-label="Share of the endpoint" /> <span data-check="11" data-unit="ms" data-label="Longest delay, 8 ms interval" /> <span data-check="4" data-unit="ms" data-label="Longest delay, 1 ms interval" /> For a jog control, also stop the motion in the rig's own controller when no report has come for 50 ms: a pulled cable must stop the carriage too. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Bytes of a bigger report
+
+The pendant gets a direction pad (a hat switch, 4 bits) and a second stick (Rx and Ry). The new report descriptor packs the four buttons in bits 0 to 3 and the hat in bits 4 to 7 of byte 0, followed by X, Y, Rx and Ry as signed bytes. The engineer wants to check the bytes in a USB capture.
+
+```text title="Exercise 2: the new report"
+ ┌────────────┬────┬────┬────┬────┐
+ │ hat │ YXBA │ X  │ Y  │ Rx │ Ry │
+ └────────────┴────┴────┴────┴────┘
+   byte 0       1    2    3    4
+```
+
+**Given:**
+- Buttons: A bit 0, B bit 1, X bit 2, Y bit 3; hat 0 to 7 (0 is north, 2 is east), 0x0F when centred
+- Axes: signed 8-bit, -127 to 127, two's complement
+- The state: buttons A and X pressed, hat east, X = 63, Y = -127, Rx = 0, Ry = 100
+
+**Find:** the report length, and the values of byte 0, byte 2 and byte 4.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Length.** 1 byte for buttons and hat, 4 axes of 1 byte: 5 bytes. ✅
+
+2. **Byte 0.** Buttons A and X: bits 0 and 2, 0b0101 = 0x5. Hat east is 2 in the upper 4 bits: 0x20. Byte 0 = 0x25 = 37. ✅
+
+3. **Byte 1, X.** 63 = 0x3F. ✅
+
+4. **Byte 2, Y.** -127 in two's complement is $256 - 127 = 129$ = 0x81. ✅
+
+5. **Byte 4, Ry.** 100 = 0x64. The capture shows `25 3F 81 00 64`. ✅
+
+6. **The struct and the descriptor items.**
+
+   ```c
+   typedef struct __attribute__((packed)) {
+       uint8_t buttons : 4;   /* A, B, X, Y */
+       uint8_t hat     : 4;   /* 0 to 7, 0x0F centred */
+       int8_t  x, y, rx, ry;
+   } pendant_report_t;
+
+   /* in the report descriptor, after the buttons, in place of the padding */
+   0x05, 0x01,        /* Usage Page (Generic Desktop)       */
+   0x09, 0x39,        /* Usage (Hat Switch)                 */
+   0x15, 0x00,        /* Logical Minimum (0)                */
+   0x25, 0x07,        /* Logical Maximum (7)                */
+   0x75, 0x04,        /* Report Size (4)                    */
+   0x95, 0x01,        /* Report Count (1)                   */
+   0x81, 0x42,        /* Input (Data, Var, Abs, Null State) */
+   ```
+   The Null State flag tells the host that 0x0F, outside 0 to 7, means "centred". The axes need Usages 0x33 (Rx) and 0x34 (Ry) and a Report Count of 4. ✅
+
+7. **Answer and check.** <span data-check="5" data-tol="0" data-unit="bytes" data-label="Report length" /> <span data-check="37" data-tol="0.5" data-label="Byte 0 (hex is fine)" /> <span data-check="129" data-tol="0.5" data-label="Byte 2, Y (hex is fine)" /> <span data-check="100" data-tol="0.5" data-label="Byte 4, Ry (hex is fine)" /> At 125 reports a second the bigger report is 625 bytes a second, still about 1 percent of the endpoint. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A camera pan with an off-centre stick
+
+The pendant's stick pans an inspection camera. At power-up the firmware measured the stick's rest position as 2,010 on the X axis. The camera must stay still at rest and pan smoothly when the stick moves.
+
+```text title="Exercise 3: raw reading to axis value"
+ 127 ┤             ____
+     │           /
+   0 ┤ ─ ─ ─ ──── dead zone
+     │     /
+-124 ┤ ___/
+     └──┼───┼───┼───┼── raw
+        0  2010    4095
+```
+
+**Given:**
+- Centre 2,010; dead zone 100 counts
+- The lesson's `adc_to_axis()`: (raw - centre) × 127 / 2048, cut toward 0 (C integer division), then limited to -127 to 127
+- Readings: 2,600, 1,950, 0 and 4,095
+
+**Find:** the axis value for each of the four readings, and the share of the travel the dead zone takes.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **2,600.** $2{,}600 - 2{,}010 = 590$; $590 \times 127 / 2{,}048 = 36.6$, cut to 36. ✅
+
+2. **1,950.** $1{,}950 - 2{,}010 = -60$, inside the 100-count dead zone: 0. ✅
+
+3. **0.** $-2{,}010 \times 127 / 2{,}048 = -124.6$, cut toward 0 to -124: the stick cannot reach -127 on this side. ✅
+
+4. **4,095.** $2{,}085 \times 127 / 2{,}048 = 129.3$, limited to 127. ✅
+
+5. **Dead zone.** $100 / 2{,}048 = 4.9$ percent of the travel on each side. ✅
+
+6. **A better scale.** Scale each side by its own length and start at the edge of the dead zone, so the output rises from 0 to 127 on each side with no jump:
+
+   ```c
+   int32_t d = (int32_t)raw - center;
+   if (abs(d) < DEAD_ZONE) return 0;
+   int32_t span = (d > 0) ? (4095 - center) : center;   /* 2085 or 2010 */
+   int32_t s = (d > 0) ? d - DEAD_ZONE : d + DEAD_ZONE;
+   return (int8_t)(s * 127 / (span - DEAD_ZONE));
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="36" data-tol="0" data-label="Axis value for 2,600" /> <span data-check="0" data-tol="0" data-label="Axis value for 1,950" /> <span data-check="-124" data-tol="0" data-label="Axis value for 0" /> <span data-check="127" data-tol="0" data-label="Axis value for 4,095" /> <span data-check="4.9" data-unit="%" data-label="Dead zone share" /> The two sides of an off-centre stick have different lengths; scaling them apart gives the full range both ways. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A serial log that keeps up
+
+The test rig also streams four strain gauge readings, 1,000 times a second, over the CDC serial port as text lines such as `1234,1234,1234,1234` with a carriage return and a line feed. In the main loop `tud_task()` is sometimes not called for 20 ms while the firmware writes a calibration table to flash. Meanwhile the lines collect in the CDC transmit FIFO.
+
+```text title="Exercise 4: one line"
+ ┌────┬─┬────┬─┬────┬─┬────┬────┐
+ │1234│,│1234│,│1234│,│1234│\r\n│
+ └────┴─┴────┴─┴────┴─┴────┴────┘
+```
+
+**Given:**
+- 21 bytes a line; 1,000 lines a second
+- Bulk packets of up to 64 bytes
+- `CFG_TUD_CDC_TX_BUFSIZE` = 256 bytes
+
+**Find:** the bytes a second, the full packets a second, how long the 256-byte FIFO lasts without `tud_task()`, and the smallest power-of-two FIFO that covers the 20 ms pause.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Bytes a second.** $21 \times 1{,}000 = 21{,}000$ bytes a second. ✅
+
+2. **Packets.** $21{,}000 / 64 = 328$ full packets a second. Full speed carries far more on a bulk endpoint, so the bus is not the limit. ✅
+
+3. **The FIFO.** $256 / 21{,}000 = 12.2$ ms. During a 20 ms pause the firmware tries to queue 420 bytes, and `tud_cdc_write()` takes only what fits: lines are cut. ✅
+
+4. **A FIFO that covers the pause.** 420 bytes or more: 512, which lasts 24.4 ms.
+
+   ```c
+   #define CFG_TUD_CDC_TX_BUFSIZE 512   /* in tusb_config.h */
+   ```
+   Sending the four readings as 8 binary bytes in place of 21 text bytes would also do it: 160 bytes in 20 ms. ✅
+
+5. **Answer and check.** <span data-check="21000" data-unit="bytes/s" data-label="Bytes a second" /> <span data-check="328" data-unit="packets/s" data-tol="1" data-label="Full packets a second" /> <span data-check="12.2" data-unit="ms" data-label="Time the 256-byte FIFO lasts" /> <span data-check="512" data-tol="0" data-unit="bytes" data-label="FIFO size for the 20 ms pause" /> Check `tud_cdc_write_available()` before each line, and count the lines dropped, so a lost line is known and not silent. ✅
+
+</Steps>
+
+</details>
 
 ## Summary
 
