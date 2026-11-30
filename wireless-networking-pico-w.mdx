@@ -1162,28 +1162,208 @@ async def mqtt_loop(client):
 
 Add this coroutine to the `asyncio.gather()` call in `main()` alongside the animation and server tasks.
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-<Card title="Experiment 1: Add More Animation Patterns" icon="pencil">
-Add two patterns: "sparkle", brief white flashes on random pixels, and "fire", flickering flames in warm color gradients. Add their buttons to the HTML page and their POST handlers to the server, and find for each the frame delay that looks natural.
-</Card>
+The exercises use this lesson's project: a Pico W in MicroPython that serves a web page, drives a WS2812B strip and can publish to an MQTT broker. Average current is charge divided by time: $\bar{I} = (I_1 t_1 + I_2 t_2) / (t_1 + t_2)$.
 
-<Card title="Experiment 2: mDNS Discovery" icon="pencil">
-Reach the device at `http://neopixel.local` in place of its IP address. MicroPython has no mDNS by default, so write a minimal responder: a UDP listener on the multicast address 224.0.0.251, port 5353, that answers queries for your hostname with the Pico's IP address.
-</Card>
+### Exercise 1: A status strip on a USB port
 
-<Card title="Experiment 3: BLE Control" icon="pencil">
-The CYW43439 supports Bluetooth Low Energy. With MicroPython's `bluetooth` module, create a BLE GATT service with characteristics for color (3 bytes: R, G, B), pattern (1 byte: pattern index) and brightness (1 byte: 0 to 100). Send commands from a BLE central script on your computer or a phone app such as nRF Connect, and compare latency and range with Wi-Fi HTTP.
-</Card>
+A workshop hangs a 30-LED strip over its machines as a status display, run by the Pico W from a USB charger port that gives 500 mA. The lesson's `NeoPixel` class scales every colour by `brightness` (0.0 to 1.0) before it sends it. The owner wants the strip as bright as the port allows, even when someone picks full white.
 
-<Card title="Experiment 4: Scheduled On/Off Times" icon="pencil">
-Turn the strip on and off at set times. Get the current time over NTP (`ntptime.settime()` in MicroPython), store the schedule in a JSON file on the filesystem, add endpoints to the web server to set it, and show it on the HTML page.
-</Card>
-</CardGrid>
+```text title="Exercise 1: the wiring"
+ USB 5 V ──┬──────────── strip 5V
+           │
+        Pico W VBUS
+ GP2 ──[330R]─────────── strip DIN
+ GND ─────────────────── strip GND
+```
+
+**Given:**
+- 30 LEDs; full white: 20 mA for each colour, 60 mA an LED
+- The Pico W with Wi-Fi on: up to 100 mA; port limit 500 mA
+- A colour value is `int(value × brightness)`
+
+**Find:** the strip current at full white, the largest brightness that keeps the total at 500 mA, the colour value that full white then sends, and the real strip current with that value.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Full white.** $30 \times 60 = 1{,}800$ mA, more than three times what the port gives. ✅
+
+2. **Budget for the strip.** $500 - 100 = 400$ mA. ✅
+
+3. **Largest brightness.** $400 / 1{,}800 = 0.222$. ✅
+
+4. **Colour value.** `int(255 × 0.222)` = 56. ✅
+
+5. **Real current.** Each colour draws in proportion to its value: $1{,}800 \times 56 / 255 = 395$ mA, just inside the budget. ✅
+
+6. **The code.** Clamp the brightness the web page may set, so no slider position can overload the port:
+
+   ```python
+   MAX_BRIGHTNESS = 0.22          # 30 LEDs on a 500 mA port
+
+   def set_brightness(self, value):
+       self.brightness = max(0.0, min(value, MAX_BRIGHTNESS))
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="1800" data-unit="mA" data-label="Strip current at full white" /> <span data-check="0.222" data-tol="0.002" data-label="Largest brightness" /> <span data-check="56" data-tol="0" data-label="Colour value at full white" /> <span data-check="395" data-unit="mA" data-label="Real strip current" /> For full brightness, give the strip its own 5 V supply of 2 A and join the grounds. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A Wi-Fi sensor node on batteries
+
+A Pico W measures the temperature of a cold room and sends it to the broker every 5 minutes, from three AA cells. Each time it wakes, it joins Wi-Fi, opens a TLS connection, publishes and sleeps again. A bench meter shows the current.
+
+```text title="Exercise 2: current against time"
+ 60 mA │█                 █
+       │█                 █
+  2 mA │█▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█▁▁▁
+       └┴─────────────────┴──── t
+        3.5 s awake, then 296.5 s asleep
+```
+
+**Given:**
+- Awake: 3.5 s at 60 mA on average; asleep (`lightsleep`, Wi-Fi off): 2.0 mA
+- Period 300 s; cells: 2,000 mAh usable
+- Option: a timer chip that cuts the power completely between readings (its own current is under 1 µA)
+
+**Find:** the average current and the battery life in days, and the battery life with the timer chip at 5 and at 15 minutes.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Charge in one period.** Awake $60 \times 3.5 = 210$ mA·s; asleep $2.0 \times 296.5 = 593$ mA·s. ✅
+
+2. **Average current.** $(210 + 593) / 300 = 2.68$ mA. ✅
+
+3. **Battery life.** $2{,}000 / 2.68 = 747$ hours, 31.1 days. The sleep takes 74 percent of the charge: the long quiet part costs more than the short busy part. ✅
+
+4. **With the timer chip, 5 minutes.** Only the awake charge is left: $210 / 300 = 0.70$ mA, $2{,}000 / 0.70 = 2{,}857$ h, 119 days. ✅
+
+5. **With the timer chip, 15 minutes.** $210 / 900 = 0.233$ mA: 357 days, about a year. ✅
+
+6. **The code.** With the power cut between readings, the program runs once from the top at each start:
+
+   ```python
+   # main.py: runs at every power-up from the timer chip
+   connect_wifi()                 # about 2 s of the 3.5 s
+   client.connect()
+   client.publish(TOPIC, payload())
+   client.disconnect()
+   done_pin.value(1)              # tell the timer chip: switch off now
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="2.68" data-unit="mA" data-label="Average current" /> <span data-check="31.1" data-unit="days" data-label="Battery life with lightsleep" /> <span data-check="119" data-unit="days" data-label="Battery life with the timer chip, 5 min" /> <span data-check="357" data-unit="days" data-label="Battery life with the timer chip, 15 min" /> To make a node last, measure the sleep current first: here it costs almost three times as much charge as the radio. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: MQTT on a metered link
+
+A cold room sits far from the office, and its Pico W reaches the internet through a small 4G router with a monthly data plan. It publishes one reading a minute to `d/SWD-7Q4K2M/t` over TLS. The owner asks how much of the plan it uses.
+
+```text title="Exercise 3: one PUBLISH packet"
+ ┌──┬───┬──────┬───────────────────────┐
+ │30│len│topic │ payload (JSON)        │
+ └──┴───┴──────┴───────────────────────┘
+  1   1  2 + 14   26 bytes
+```
+
+**Given:**
+- Topic `d/SWD-7Q4K2M/t`, 14 bytes; payload `{"t":24.6,"h":51,"v":3.98}`, 26 bytes
+- PUBLISH at QoS 0: 1 byte type, 1 byte length, 2 bytes topic length, the topic, the payload
+- TLS, TCP and IP headers and the TCP acknowledgement add about 110 bytes a message
+- One message a minute; a month of 30 days
+
+**Find:** the size of the PUBLISH packet, the bytes a day, and the megabytes a month.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **PUBLISH packet.** $1 + 1 + 2 + 14 + 26 = 44$ bytes. ✅
+
+2. **On the link.** $44 + 110 = 154$ bytes a message: the headers are more than twice the message. ✅
+
+3. **A day.** $154 \times 1{,}440 = 221{,}760$ bytes. ✅
+
+4. **A month.** $221{,}760 \times 30 = 6.65$ MB, a small part of even the cheapest plan. ✅
+
+5. **Keep the payload short.** Build the JSON with a format string, because `json.dumps()` may add a space after every comma and colon:
+
+   ```python
+   payload = '{{"t":{:.1f},"h":{:d},"v":{:.2f}}}'.format(t, h, v)
+   client.publish(b"d/SWD-7Q4K2M/t", payload)
+   ```
+   Keep the connection open between messages: a new TLS connection each minute would cost several kilobytes for the handshake, many times the data. ✅
+
+6. **Answer and check.** <span data-check="44" data-tol="0" data-unit="bytes" data-label="PUBLISH packet" /> <span data-check="221760" data-unit="bytes" data-label="Bytes a day" /> <span data-check="6.65" data-unit="MB" data-label="Megabytes a month" /> On a metered link, count the headers and the handshakes, not only the payload. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A browser that freezes the strip
+
+The lesson notes that a client that connects and sends nothing holds the server in `recv()` until its 2 s timeout, and the strip stands still. On the workshop's status strip that shows as a "breathe" pattern that stops in the middle of a breath.
+
+```text title="Exercise 4: who runs when"
+ animation ██ ██ ██            ██ ██
+ server       .  .  ███████████  .
+                    recv() waits 2 s
+```
+
+**Given:**
+- "breathe": one frame every 20 ms, 256 frames a breath
+- `recv()` timeout 2 s; a shorter timeout of 0.2 s is proposed
+
+**Find:** the frames lost to one silent client, the length of one breath, the share of a breath lost, and the frames lost with the 0.2 s timeout.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Frames lost.** $2{,}000 / 20 = 100$ frames. ✅
+
+2. **One breath.** $256 \times 20 = 5{,}120$ ms, 5.12 s. ✅
+
+3. **Share.** $2 / 5.12 = 39$ percent of a breath: everyone sees it. ✅
+
+4. **With 0.2 s.** $200 / 20 = 10$ frames, 0.2 s: a short stop, but still a stop. A phone on a weak link may need more than 0.2 s to send its request, so a short timeout also loses real requests. ✅
+
+5. **The better fix.** Let the server wait with `await`, so the animation runs while a client is slow. `asyncio.start_server()` gives each client a stream that waits without blocking:
+
+   ```python
+   async def handle(reader, writer):
+       line = await reader.readline()          # other tasks run meanwhile
+       # ... read the headers and the body the same way, then answer
+       await writer.drain()
+       writer.close()
+
+   asyncio.create_task(asyncio.start_server(handle, "0.0.0.0", 80))
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="100" data-tol="0" data-label="Frames lost, 2 s timeout" /> <span data-check="5.12" data-unit="s" data-label="One breath" /> <span data-check="39" data-unit="%" data-tol="1" data-label="Share of a breath lost" /> <span data-check="10" data-tol="0" data-label="Frames lost, 0.2 s timeout" /> In `uasyncio` every wait must be an `await`; a timeout only limits the damage. ✅
+
+</Steps>
+
+</details>
 
 ## Summary
 
