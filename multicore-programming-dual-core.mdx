@@ -729,23 +729,210 @@ A tuner app on a phone, held near the buzzer, tests both cores at once:
 <InArticleAd />
 
 
-<CardGrid>
-<Card title="Exercise 1: Add Triangle and Sine Waves" icon="pencil">
-Add two waveforms to `compute_sample()`: triangle and sine. For triangle, take the absolute value of a sawtooth centered at zero. For sine, compute a 256-entry lookup table at startup and index it with the phase accumulator. Cycle through all four waveforms with the long-press toggle.
-</Card>
+The exercises use this lesson's numbers: 125 MHz on each core, 16,000 samples a second for the synthesizer, a phase step of $f \times 65{,}536 / 16{,}000$ in a 16-bit phase, and an inter-core FIFO of 8 words in each direction. An answer box takes hex (0x...) or decimal.
 
-<Card title="Exercise 2: Polyphony with Two Oscillators" icon="pencil">
-Use both cores as oscillators: Core 0 makes one tone and Core 1 a second tone on another PWM pin (GP19). Allow two buttons at once, the lower-numbered one on Core 0 and the higher-numbered one on Core 1. Both cores now run audio loops, so a timer interrupt must scan the buttons.
-</Card>
+### Exercise 1: Warning tones for a compressor
 
-<Card title="Exercise 3: FIFO Throughput Measurement" icon="pencil">
-Core 0 pushes 10,000 values through the FIFO and Core 1 pops them; measure the total time with `time_us_64()` and compute words per second. Repeat with shared memory (a ring buffer protected by a spinlock) in place of the FIFO, compare the two, and explain the difference.
-</Card>
+The synthesizer becomes the sounder of an air compressor's controller: 880 Hz means "warning, check the oil", 1,760 Hz means "stop now". A service engineer compares the tones with a tuner app and asks how close they are.
 
-<Card title="Exercise 4: Core 1 Watchdog" icon="pencil">
-Core 1 pushes a "heartbeat" value to the FIFO every 500 ms. If Core 0 sees no heartbeat for 2 seconds, it prints a warning and restarts Core 1 with `multicore_reset_core1()` followed by `multicore_launch_core1()`. Test it with a deliberate `while(1)` hang in Core 1 after a delay.
-</Card>
-</CardGrid>
+```text title="Exercise 1: the phase, step by step"
+ 65535 ┤      /│      /│
+       │    /  │    /  │
+       │  /    │  /    │
+     0 ┼/──────┼/──────┼── samples
+        one cycle = 65536 / step samples
+```
+
+**Given:**
+- 16,000 samples a second; a 16-bit phase (0 to 65,535)
+- The step is cut to a whole number, as in `update_phase_step()`
+
+**Find:** the step and the real frequency for 880 Hz and 1,760 Hz, the frequency step of the 16-bit phase, and the step for 880 Hz with a 32-bit phase.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **880 Hz.** $880 \times 65{,}536 / 16{,}000 = 3{,}604.48$, cut to 3,604: $3{,}604 \times 16{,}000 / 65{,}536 = 879.88$ Hz. ✅
+
+2. **1,760 Hz.** $7{,}208.96$, cut to 7,208: 1,759.77 Hz. ✅
+
+3. **Frequency step.** One step of the phase step changes the tone by $16{,}000 / 65{,}536 = 0.244$ Hz. The tones are at most 0.24 Hz low, far less than anyone hears. ✅
+
+4. **32-bit phase.** The step becomes $880 \times 2^{32} / 16{,}000 = 236{,}223{,}201$ = 0x0E147AE1, and the tone 879.999999 Hz. The top 16 bits of the 32-bit phase then take the place of the old phase:
+
+   ```c
+   static uint32_t phase, step;
+   step = (uint32_t)(((uint64_t)freq << 32) / SAMPLE_RATE);
+   phase += step;
+   uint16_t p16 = phase >> 16;     /* use p16 where the code used phase */
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="3604" data-tol="0" data-label="Step for 880 Hz" /> <span data-check="879.88" data-unit="Hz" data-tol="0.01" data-label="Real frequency for 880 Hz" /> <span data-check="1759.77" data-unit="Hz" data-tol="0.01" data-label="Real frequency for 1,760 Hz" /> <span data-check="0.244" data-unit="Hz" data-tol="0.001" data-label="Frequency step, 16-bit phase" /> <span data-check="236223201" data-tol="0.5" data-label="Step for 880 Hz, 32-bit phase (hex is fine)" /> For an alarm the 16-bit phase is plenty; a 32-bit phase is for a test tone that must be exact. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Room for a sine on core 0
+
+The operators want a soft sine tone for the warning, in place of the hard square wave. Core 0 makes every sample and then waits for the next sample time; core 1 only scans buttons. The engineer measures how many cycles one sample takes with each method.
+
+```text title="Exercise 2: core 0, one sample period"
+ ├──── 62.5 us ───────┤
+ ┌──────┐
+ │ work │   wait      │ next sample
+ └──────┴─────────────┘
+```
+
+**Given:**
+- 16,000 samples a second; 125 MHz
+- Measured cycles a sample: square or sawtooth 180; `sinf()` from the C library (software floating point) 2,400; a 256-entry sine table 210
+
+**Find:** the cycles in one sample period, the load of core 0 with `sinf()` and with the table, and the highest sample rate at which `sinf()` keeps the load at 50 percent.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Cycles a sample.** $125{,}000{,}000 / 16{,}000 = 7{,}812.5$ cycles in each 62.5 µs. ✅
+
+2. **Load with `sinf()`.** $2{,}400 / 7{,}812.5 = 30.7$ percent. It works, because the Cortex-M0+ computes floating point in software, but it is slow. ✅
+
+3. **Load with the table.** $210 / 7{,}812.5 = 2.7$ percent, close to the square wave's 2.3 percent. ✅
+
+4. **Limit for `sinf()`.** At 50 percent load a sample may take 2,400 cycles out of 4,800: $125{,}000{,}000 / 4{,}800 = 26.0$ kHz. ✅
+
+5. **The table.**
+
+   ```c
+   static uint8_t sine[256];
+   for (int i = 0; i < 256; i++)              /* once, at start */
+       sine[i] = (uint8_t)((PWM_WRAP - 1) * (0.5f + 0.5f * sinf(i * 6.2832f / 256)));
+
+   case WAVE_SINE: return sine[phase >> 8];   /* top 8 bits of the phase */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="7812.5" data-label="Cycles in one sample period" /> <span data-check="30.7" data-unit="%" data-label="Load with sinf()" /> <span data-check="2.7" data-unit="%" data-label="Load with the table" /> <span data-check="26.0" data-unit="kHz" data-label="Highest rate with sinf() at 50 percent" /> Compute the slow function once, at start, and look it up in the loop: 256 bytes of RAM save 28 percent of a core. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A pressure logger that must not lose a sample
+
+On a pump skid, core 1 reads a pressure transmitter 2,000 times a second and pushes each reading to core 0, which writes them to an external flash. A sector erase stops core 0 for about 45 ms, and up to 400 ms at worst. While core 0 waits, the readings must wait somewhere.
+
+```text title="Exercise 3: the path of one reading"
+ ┌────────┐ push ┌───────┐ pop ┌────────┐
+ │ core 1 ├─────>│ FIFO  ├────>│ core 0 │
+ │ 2 kHz  │      │8 words│     │ flash  │
+ └────────┘      └───────┘     └────────┘
+```
+
+**Given:**
+- 2,000 readings a second, one 32-bit word each
+- FIFO: 8 words; erase 45 ms typical, 400 ms at worst
+- A ring buffer in shared RAM, its size a power of two words
+
+**Find:** how long a full FIFO covers, the readings that arrive during a typical and a worst erase, and the ring buffer size in words and bytes.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **The FIFO.** $8 / 2{,}000 = 4$ ms. After that a blocking push stops core 1, and readings are missed. ✅
+
+2. **Typical erase.** $2{,}000 \times 0.045 = 90$ readings wait. ✅
+
+3. **Worst erase.** $2{,}000 \times 0.4 = 800$ readings. ✅
+
+4. **Ring buffer.** The next power of two above 800 is 1,024 words, 4,096 bytes. A power of two lets the index wrap with a mask, `i & 1023`, in place of a division. ✅
+
+5. **The code.** One core writes the head and the other the tail, so a single writer and a single reader need no lock; the memory barrier makes the data visible before the index:
+
+   ```c
+   #define RB 1024
+   static uint32_t rb[RB];
+   static volatile uint32_t head, tail;
+
+   /* core 1, every 0.5 ms */
+   if (head - tail < RB) { rb[head & (RB - 1)] = reading; __dmb(); head++; }
+   else overruns++;
+
+   /* core 0, between flash jobs */
+   while (tail != head) { save(rb[tail & (RB - 1)]); __dmb(); tail++; }
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="4" data-unit="ms" data-label="Time a full FIFO covers" /> <span data-check="90" data-tol="0" data-label="Readings in a typical erase" /> <span data-check="800" data-tol="0" data-label="Readings in a worst erase" /> <span data-check="1024" data-tol="0" data-unit="words" data-label="Ring buffer size" /> The FIFO is for short messages; a steady stream across a long wait needs a buffer sized from the longest wait. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A heartbeat for core 1
+
+The compressor controller must never sit with a hung core 1, because then no button works. Core 1 pushes a heartbeat every 500 ms. Core 0 checks every 100 ms; if the last heartbeat is more than 2,000 ms old, it stops feeding the hardware watchdog, which then resets the whole chip after its timeout.
+
+```text title="Exercise 4: from hang to reset"
+ beats  ┼──┼──┼──┼ hang
+ core 0 ├──── feeds ────┤ stops (2.1 s)
+ wdog                   ├── 3 s ──┤ reset
+```
+
+**Given:**
+- Heartbeat every 500 ms; core 0 checks every 100 ms; limit 2,000 ms
+- Watchdog timeout 3,000 ms; the RP2040 allows at most 8,388 ms
+- Core 1 hangs just after a heartbeat
+
+**Find:** the heartbeats missed before core 0 acts, the longest time from the hang to the reset, and the longest time if core 0 restarts core 1 itself at the moment it sees the fault.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Missed heartbeats.** Beats were due at 0.5, 1.0, 1.5 and 2.0 s after the hang: 4 are missed before the last one is more than 2,000 ms old. ✅
+
+2. **When core 0 acts.** The age passes 2,000 ms at 2.0 s; the next check comes at most 100 ms later, at 2.1 s. From that check on, core 0 no longer feeds the watchdog. ✅
+
+3. **Reset by the watchdog.** Its last feed was at the latest 2.1 s, so it fires at most $2.1 + 3.0 = 5.1$ s after the hang. ✅
+
+4. **Restart of core 1 only.** Core 0 restarts core 1 at the check at 2.1 s; core 0 and the USB link keep running. ✅
+
+5. **The code on core 0.**
+
+   ```c
+   watchdog_enable(3000, true);
+   uint32_t last_beat = to_ms_since_boot(get_absolute_time());
+   while (1) {
+       uint32_t now = to_ms_since_boot(get_absolute_time());
+       while (multicore_fifo_rvalid()) {
+           if (multicore_fifo_pop_blocking() == HEARTBEAT) last_beat = now;
+       }
+       if (now - last_beat <= 2000) {
+           watchdog_update();
+       } else {
+           multicore_reset_core1();             /* or let the watchdog reset all */
+           multicore_launch_core1(core1_main);
+           last_beat = now;
+       }
+       sleep_ms(100);
+   }
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="4" data-tol="0" data-label="Heartbeats missed" /> <span data-check="5.1" data-unit="s" data-label="Longest time to a watchdog reset" /> <span data-check="2.1" data-unit="s" data-label="Longest time to a restart of core 1" /> The watchdog is the last line: it also catches a hang of core 0, which no code on core 0 can catch. ✅
+
+</Steps>
+
+</details>
 
 ## Summary
 
