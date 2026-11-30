@@ -635,10 +635,207 @@ Open a text editor and click into it before plugging the Pico in. The device wil
 <InArticleAd />
 
 
-1. Modify the `MESSAGE` string to type your full name, email address, and a greeting on separate lines. Verify that special characters (periods, at-signs, colons) are handled correctly, and add any missing keycode mappings.
-2. Add an on-board LED blink after each character is typed. Use `gpio_put(PICO_DEFAULT_LED_PIN, 1)` and `gpio_put(PICO_DEFAULT_LED_PIN, 0)` with a short delay. This gives visual feedback during typing.
-3. Make the Pico wait for a button press before typing. Connect a tactile button between GP14 and GND, enable the internal pull-up with `gpio_pull_up()`, and only call `type_string()` when the button is pressed. This prevents accidental typing on every plug-in.
-4. Extend the firmware to type the message repeatedly with a 5-second pause between cycles. Add a cycle counter and stop after 3 repetitions, then turn on the LED to indicate completion.
+The exercises use this lesson's numbers: 2 MB of flash from address 0x10000000, 264 KB of SRAM in six banks, UF2 blocks that each carry 256 bytes of program, and the text injector's 80 ms for one character. An answer box takes hex (0x...) or decimal.
+
+### Exercise 1: Test results typed into a spreadsheet
+
+A production test bench checks power boards, one every 6 seconds. After each test the Pico types one line into the open spreadsheet: the serial number, a Tab, the result, a Tab, the output voltage and Enter, so each value lands in its own cell. The keyboard's endpoint descriptor asks the computer to collect a report every 10 ms.
+
+```text title="Exercise 1: one character, two reports"
+ key down     key up       pause
+ ├─ 15 ms ───┼─ 15 ms ───┼─ 50 ms ───┤
+ │◄────────── 80 ms ────────────────►│
+ polls: every 10 ms
+```
+
+**Given:**
+- One line: `240817\tPASS\t3.31\n`, 17 keystrokes (each `\t` and `\n` is one key)
+- The firmware's timing: 15 ms down, 15 ms up, 50 ms pause, 80 ms a character
+- Endpoint interval 10 ms; one test every 6 s
+
+**Find:** the time to type one line, the share of the 6 s test cycle it takes, and the time for the line if each of the two reports waits only one 10 ms poll and the pause is removed.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One line.** $17 \times 80 = 1{,}360$ ms, 1.36 s. ✅
+
+2. **Share of the cycle.** $1.36 / 6 = 0.227$: the typing takes 22.7 percent of each test cycle, and the operator waits 1.36 s for the line. ✅
+
+3. **The fastest safe timing.** The computer collects a report only when it polls the endpoint. A key-down report must stay in place for one poll, and the key-up report for the next one, so one character needs at least $2 \times 10 = 20$ ms. ✅
+
+4. **The line at 20 ms a character.** $17 \times 20 = 340$ ms. Shorter waits would put a new report in place before the computer has read the old one, and keys would be lost. ✅
+
+5. **The change in `send_key()`.** Keep a little margin over the 10 ms poll, which some computers stretch:
+
+   ```c
+   tud_hid_keyboard_report(0, modifier, report);
+   usb_delay_ms(12);                 /* one poll plus margin */
+   tud_hid_keyboard_report(0, 0, NULL);
+   usb_delay_ms(12);
+   ```
+   That gives 24 ms a character, 0.41 s for the line. ✅
+
+6. **Answer and check.** <span data-check="1.36" data-unit="s" data-label="Time for one line" /> <span data-check="22.7" data-unit="%" data-label="Share of the 6 s cycle" /> <span data-check="340" data-unit="ms" data-label="Line time at 20 ms a character" /> A keyboard can never be faster than its poll interval allows: two polls a key, here 50 characters a second at best. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Flash and RAM of the test bench firmware
+
+The test bench firmware adds result checks and a calibration table to the text injector. The build prints the sizes of the three parts of the program: `text` (code and constants, in flash), `data` (variables with a start value: stored in flash and copied to RAM at start) and `bss` (variables that start at 0, in RAM only).
+
+```text title="Exercise 2: where each part goes"
+ flash 2 MB             SRAM 264 KB
+ ┌──────────────┐      ┌──────────────┐
+ │ text         │      │ data (copy)  │
+ │ data (start) ├─────>│ bss          │
+ └──────────────┘      └──────────────┘
+```
+
+**Given:**
+- `text` = 41,872 bytes; `data` = 312 bytes; `bss` = 9,480 bytes
+- Flash 2 MB = 2,097,152 bytes from 0x10000000; SRAM 264 KB = 270,336 bytes
+- One UF2 block is 512 bytes and carries 256 bytes of program
+
+**Find:** the share of flash used, the share of SRAM used by `data` and `bss`, the number of UF2 blocks and the size of the `.uf2` file, and the flash address of the last block.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Flash.** `text` + `data` = $41{,}872 + 312 = 42{,}184$ bytes: $42{,}184 / 2{,}097{,}152 = 2.01$ percent. ✅
+
+2. **SRAM.** `data` + `bss` = $312 + 9{,}480 = 9{,}792$ bytes: $9{,}792 / 270{,}336 = 3.62$ percent. The stacks of the two cores (2 KB each) are not in this number; they have their own small banks. ✅
+
+3. **UF2 blocks.** $42{,}184 / 256 = 164.8$, so 165 blocks. ✅
+
+4. **File size.** $165 \times 512 = 84{,}480$ bytes: twice the program, because each block also carries its address, its number and markers. ✅
+
+5. **Address of the last block.** Block 0 starts at 0x10000000 and each block moves 256 bytes on: $164 \times 256 = 41{,}984$ = 0xA400, so the last block starts at 0x1000A400. ✅
+
+6. **Answer and check.** <span data-check="2.01" data-unit="%" data-label="Share of flash" /> <span data-check="3.62" data-unit="%" data-label="Share of SRAM" /> <span data-check="165" data-tol="0" data-label="UF2 blocks" /> <span data-check="84480" data-tol="0" data-unit="bytes" data-label="Size of the .uf2 file" /> <span data-check="268477440" data-tol="0.5" data-label="Address of the last block (hex is fine)" /> The program fills 2 percent of the flash, so a large calibration table or a log of results fits easily after it. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Banks and stacks on the test bench
+
+On the test bench, core 0 runs the USB keyboard and core 1 reads the measurement converter, while a DMA channel copies 1,000 readings into a buffer of 32-bit words. The engineer wants to know where things are in SRAM: which bank a word lives in, and where each core's stack begins.
+
+```text title="Exercise 3: striped banks"
+ address ends in:
+  ..00    ..04    ..08    ..0C    ..10
+ ┌───────┬───────┬───────┬───────┬───────┐
+ │bank 0 │bank 1 │bank 2 │bank 3 │bank 0 │
+ └───────┴───────┴───────┴───────┴───────┘
+```
+
+**Given:**
+- In the striped region (from 0x20000000), word $n$ goes to bank $n \bmod 4$, so the bank is bits 3 and 2 of the address
+- SRAM4 (4 KB) starts at 0x20040000 and holds the core 1 stack; SRAM5 (4 KB) starts at 0x20041000 and holds the core 0 stack
+- A stack starts at the top end of its bank and grows down
+- A word of the buffer is at 0x2000A6F8
+
+**Find:** the bank of the word at 0x2000A6F8, how many of the 1,000 buffer words land in each bank, and the start (top) address of each core's stack.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Bank of 0x2000A6F8.** The last hex digit 8 is 1000 in binary; bits 3 and 2 are 10, which is 2. The word is in bank 2. ✅
+
+2. **Buffer words per bank.** The words go to banks 0, 1, 2, 3, 0, 1, ... in turn: $1{,}000 / 4 = 250$ words in each bank. So the DMA channel and a core reading the same buffer rarely meet in one bank in the same cycle. ✅
+
+3. **Core 0 stack.** SRAM5 ends at 0x20041000 + 0x1000 = 0x20042000; the stack starts there and grows down. ✅
+
+4. **Core 1 stack.** SRAM4 ends at 0x20040000 + 0x1000 = 0x20041000. ✅
+
+5. **Answer and check.** <span data-check="2" data-tol="0" data-label="Bank of the word at 0x2000A6F8" /> <span data-check="250" data-tol="0" data-label="Buffer words in each bank" /> <span data-check="537141248" data-tol="0.5" data-label="Top of the core 0 stack (hex is fine)" /> <span data-check="537137152" data-tol="0.5" data-label="Top of the core 1 stack (hex is fine)" /> Each 2 KB stack fills half of its 4 KB bank, away from the striped data. A core 0 stack that grows past 4 KB runs into the top of the core 1 stack, a fault that is hard to find, so keep large local arrays out of deep function calls. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A start button on a long cable
+
+The operator starts each test with a foot switch at the end of a 2 m cable on GP14. A 100 nF capacitor across the switch stops contact bounce. Pressing the switch empties the capacitor at once, but on release only the internal pull-up charges it again, so the pin rises slowly. The firmware must not type until the switch is pressed, and must not see one press as two.
+
+```text title="Exercise 4: the circuit"
+ 3V3
+  │
+ [pull-up 50 to 80k, inside]
+  │
+  ├──── GP14
+  │
+ ═╪═ 100 nF   ─o o─ foot switch
+  │            │
+ GND ──────────┘
+```
+
+```text title="Exercise 4: voltage after release"
+ 3.3 V │          ______________
+ 2.0 V │- - - -.-'
+       │    .-'
+ 0 V   │__.'
+       └──┬──────┬──────────── time
+       release  pin reads 1
+```
+
+**Given:**
+- Pull-up 50 to 80 kΩ; capacitor 100 nF
+- The pin reads 1 above 2.0 V; supply 3.3 V
+- After release: $V(t) = 3.3\,(1 - e^{-t/RC})$
+
+**Find:** the time from release until the pin reads 1 for the weakest pull-up and for the strongest one, and write the code that waits for a steady press.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Time constants.** $RC = 80{,}000 \times 100 \times 10^{-9} = 8.0$ ms for the weakest pull-up and $50{,}000 \times 100 \times 10^{-9} = 5.0$ ms for the strongest. ✅
+
+2. **Time to 2.0 V.** $t = -RC \ln(1 - 2.0/3.3) = 0.931\,RC$: $0.931 \times 8.0 = 7.45$ ms and $0.931 \times 5.0 = 4.66$ ms. ✅
+
+3. **What it means for the code.** For up to 7.5 ms after release the pin still reads 0. A press check that sees "low" once would type a second line in that time. Ask instead for 20 ms of steady low before a press counts, and for 20 ms of steady high before the next press may count. ✅
+
+4. **The code.** It keeps calling `tud_task()` through `usb_delay_ms()` while it waits:
+
+   ```c
+   /* wait until GP14 has read `level` for `ms` milliseconds in a row */
+   static void wait_steady(bool level, uint32_t ms)
+   {
+       uint32_t n = 0;
+       while (n < ms) {
+           usb_delay_ms(1);
+           n = (gpio_get(14) == level) ? n + 1 : 0;
+       }
+   }
+
+   /* in main(), after the computer has accepted the keyboard */
+   gpio_init(14);
+   gpio_set_dir(14, GPIO_IN);
+   gpio_pull_up(14);
+   while (1) {
+       wait_steady(false, 20);   /* pressed for 20 ms */
+       type_string(line);
+       wait_steady(true, 20);    /* released for 20 ms */
+   }
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="7.45" data-unit="ms" data-label="Time to read 1, 80 kΩ pull-up" /> <span data-check="4.66" data-unit="ms" data-label="Time to read 1, 50 kΩ pull-up" /> The 20 ms rule is more than twice the slowest rise, and a person cannot press a foot switch twice in 40 ms. ✅
+
+</Steps>
+
+</details>
 
 ## Summary
 
