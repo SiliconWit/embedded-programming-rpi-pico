@@ -1069,27 +1069,208 @@ The one rule the design must keep: the CPU must finish with one buffer before th
 This is the machinery a real vibration monitor needs. Bearing and gear faults live in the kilohertz range, and catching them means sampling an accelerometer fast and without gaps, which DMA ping-pong buffering gives you: one buffer fills from the ADC while the other is processed. Stud-mount an ADXL1002 on the bearing housing in the load zone, sample it at 20 kHz or more through this pipeline and run an FFT, so the Pico reports the spectrum lines and the RMS instead of the raw stream. Any MQTT broker you run can take those features; the [machine condition monitor](/build/machine-condition-monitor/) build turns this into a monitor that alerts when a fault tone rises.
 :::
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-Four changes to try on the working recorder:
+The exercises use this lesson's numbers: the ADC clock is 48 MHz and starts one conversion every (1 + `clkdiv`) cycles, never faster than one every 96; a sample is stored as 2 bytes; the W25Q32 writes a 256-byte page in about 0.7 ms (3 ms at worst) and erases a 4 KB sector in about 45 ms (400 ms at worst). An answer box takes hex (0x...) or decimal.
 
-<CardGrid>
-<Card title="1. Increase the Sample Rate" icon="pencil">
-Change the sample rate from 8 kHz to 16 kHz or even 44.1 kHz with the ADC clock divider (`adc_set_clkdiv`). The buffers then fill faster, so check that the flash writes still finish in time. At 44.1 kHz, each 1024-sample buffer fills in about 23 ms. That is enough for the eight page writes (about 6 ms) but not for a 45 ms sector erase, so erase the sectors before recording starts or use larger buffers. Monitor the serial output to confirm no buffers are missed.
-</Card>
-<Card title="2. Add Simple Compression" icon="pencil">
-The 12-bit samples are stored as 16-bit values, wasting 4 bits each. Compress them to 4 bits per sample with ADPCM (Adaptive Differential Pulse Code Modulation), for 4 times the recording time of the 16-bit storage. The IMA ADPCM algorithm encodes the differences between consecutive samples with a step table and an index. Compress in the main loop before writing to flash, and decompress during playback.
-</Card>
-<Card title="3. Use DMA Pacing Timer Instead of ADC Clock Divider" icon="pencil">
-Run the ADC at its maximum rate and let one of the four DMA pacing timers (TREQ values 0x3B through 0x3E) limit the DMA transfers to 8 kHz. Compare the sample timing with an oscilloscope, or record a tone of known frequency and check the playback pitch.
-</Card>
-<Card title="4. Add a Recording Index" icon="pencil">
-Reserve the first 4 KB sector of flash as a directory of the start address, length and timestamp of each recording, so you can store several and choose one to play. Extend the button: single press to record, double press to play the latest clip, long press to play the next stored clip.
-</Card>
-</CardGrid>
+### Exercise 1: A vibration recorder at 25.6 kHz
+
+The recorder becomes a vibration logger for a pump bearing: an analog accelerometer on the ADC, sampled at 25.6 kHz, the rate many vibration analysers use. The ping-pong buffers and the flash writes stay as in the lesson: the CPU writes a full buffer page by page, with a sector erase first at every 4 KB boundary.
+
+```text title="Exercise 1: does the job fit?"
+ DMA  ┌── buf A ──┬── buf B ──┬── buf A ──┐
+      └───────────┴───────────┴───────────┘
+ CPU              ┌ write A ─┐┌ write B ─┐
+                  └──────────┘└──────────┘
+```
+
+**Given:**
+- Sample rate 25.6 kHz; 2 bytes a sample
+- Page write 0.7 ms per 256 bytes; sector erase 45 ms per 4 KB (typical)
+- Buffer sizes are powers of two
+
+**Find:** the `clkdiv` value, the fill time of a 1,024-sample buffer, the longest typical job for that buffer size, and the smallest buffer size whose fill time covers its own longest job.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **`clkdiv`.** $48{,}000{,}000 / 25{,}600 = 1{,}875$ cycles a sample, so `clkdiv` = 1,874. ✅
+
+2. **Fill time.** $1{,}024 / 25{,}600 = 40$ ms. ✅
+
+3. **Longest job, 1,024 samples.** 2,048 bytes are 8 pages: $8 \times 0.7 = 5.6$ ms. Every second buffer starts a new 4 KB sector, so that job is $5.6 + 45 = 50.6$ ms, longer than the 40 ms the other buffer takes to fill. The DMA would overwrite data the CPU has not saved. ✅
+
+4. **2,048 samples.** Fill time 80 ms. 4,096 bytes are 16 pages and one erase: $11.2 + 45 = 56.2$ ms, which fits. ✅
+
+5. **The worst case.** A slow erase of 400 ms fits in no buffer here. The safe design erases the recording area before the recording starts; then each job is page writes only, at worst $16 \times 3 = 48$ ms for 2,048 samples. ✅
+
+6. **Answer and check.** <span data-check="1874" data-tol="0" data-label="clkdiv" /> <span data-check="40" data-unit="ms" data-label="Fill time, 1,024 samples" /> <span data-check="50.6" data-unit="ms" data-label="Longest typical job, 1,024 samples" /> <span data-check="2048" data-tol="0" data-unit="samples" data-label="Smallest buffer that fits" /> Two buffers of 2,048 samples take 8 KB of the 264 KB SRAM, a small price for no lost data. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Three axes in round-robin
+
+The vibration logger gets a 3-axis analog accelerometer: X on ADC0, Y on ADC1, Z on ADC2. Round-robin mode converts the three in turn, and one DMA channel copies every result into one buffer, so the samples arrive interleaved: X, Y, Z, X, Y, Z. Each axis needs 3.2 kHz, and each buffer holds 512 samples of each axis.
+
+```text title="Exercise 2: one buffer"
+ index 0     1     2     3          1535
+ ┌─────┬─────┬─────┬─────┬─────┬─────┐
+ │  X  │  Y  │  Z  │  X  │ ... │  Z  │
+ └─────┴─────┴─────┴─────┴─────┴─────┘
+```
+
+**Given:**
+- 3 channels; 3.2 kHz for each; round-robin mask 0b111
+- 512 samples of each axis in one buffer; 2 bytes a sample
+
+**Find:** the total conversion rate, the `clkdiv` value, the DMA transfer count and the bytes of one buffer, its fill time, and the time between the X and Y samples of one set.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Total rate.** The ADC is shared: $3 \times 3{,}200 = 9{,}600$ conversions a second. ✅
+
+2. **`clkdiv`.** $48{,}000{,}000 / 9{,}600 = 5{,}000$ cycles, so `clkdiv` = 4,999. ✅
+
+3. **Buffer.** $3 \times 512 = 1{,}536$ transfers, $2 \times 1{,}536 = 3{,}072$ bytes. ✅
+
+4. **Fill time.** $1{,}536 / 9{,}600 = 160$ ms. ✅
+
+5. **Skew.** The axes of one set are not taken at the same moment: Y comes $1 / 9{,}600 = 104.2$ µs after X, and Z another 104.2 µs later. At 3.2 kHz that is one third of a sample period, which matters only when you compare the phase of two axes. ✅
+
+6. **The setup.**
+
+   ```c
+   adc_gpio_init(26); adc_gpio_init(27); adc_gpio_init(28);
+   adc_select_input(0);                 /* the set starts at X */
+   adc_set_round_robin(0x07);
+   adc_set_clkdiv(4999.0f);
+   adc_fifo_setup(true, true, 1, false, false);
+   /* DMA: 1,536 transfers of 16 bits, paced by DREQ_ADC */
+   /* sample i belongs to axis i % 3 */
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="9600" data-unit="Hz" data-label="Total conversion rate" /> <span data-check="4999" data-tol="0" data-label="clkdiv" /> <span data-check="3072" data-tol="0" data-unit="bytes" data-label="Bytes in one buffer" /> <span data-check="160" data-unit="ms" data-label="Fill time" /> <span data-check="104.2" data-unit="µs" data-label="Time from X to Y" /> A buffer length that is a multiple of 3 keeps every buffer starting at X. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: How long the flash can record
+
+A maintenance team wants to record a noisy gearbox for as long as possible on the 4 MB W25Q32 (4,194,304 bytes), at 16 kHz. Three ways to store the 12-bit samples are on the table: as 16-bit words (the lesson's way), packed (two samples in 3 bytes), or compressed with IMA ADPCM to 4 bits a sample.
+
+```text title="Exercise 3: two samples in 3 bytes"
+ sample a: aaaa aaaa aaaa
+ sample b: bbbb bbbb bbbb
+ ┌─────────┬──────────────┬────────┐
+ │ a[11:4] │a[3:0] b[11:8]│ b[7:0] │
+ └─────────┴──────────────┴────────┘
+```
+
+**Given:**
+- Flash 4,194,304 bytes; 16,000 samples a second
+- 16 bits, 12 bits or 4 bits a sample
+
+**Find:** the recording time for each of the three ways, and the time with ADPCM at the lesson's 8 kHz.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **16 bits.** $16{,}000 \times 2 = 32{,}000$ bytes a second: $4{,}194{,}304 / 32{,}000 = 131.1$ s. ✅
+
+2. **Packed 12 bits.** 24,000 bytes a second: 174.8 s, a third longer for a few lines of code. ✅
+
+3. **ADPCM.** 8,000 bytes a second: 524.3 s, almost 9 minutes, four times the 16-bit time. The price: ADPCM keeps the sound, not every sample exactly, so use it for listening, not for measurements. ✅
+
+4. **ADPCM at 8 kHz.** 4,000 bytes a second: 1,048.6 s, 17.5 minutes. ✅
+
+5. **The packing code.**
+
+   ```c
+   /* two 12-bit samples a, b into 3 bytes */
+   out[0] = a >> 4;
+   out[1] = ((a & 0x0F) << 4) | (b >> 8);
+   out[2] = b & 0xFF;
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="131.1" data-unit="s" data-label="Time, 16-bit samples" /> <span data-check="174.8" data-unit="s" data-label="Time, packed 12-bit samples" /> <span data-check="524.3" data-unit="s" data-label="Time, ADPCM at 16 kHz" /> <span data-check="1048.6" data-unit="s" data-label="Time, ADPCM at 8 kHz" /> Time is bytes divided by bytes a second; halve the bits or the rate and the time doubles. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Playback paced by a DMA timer
+
+The lesson plays a recording by writing each sample to the PWM level from a timed loop. A DMA channel can do this alone: one of the four DMA pacing timers raises a request at a rate of $f_{sys} \times X / Y$, and the channel copies one sample to the PWM compare register at each request. The samples are 0 to 4095, so the PWM on GP18 wraps at 4,095.
+
+```text title="Exercise 4: playback path"
+ ┌───────────────┐
+ │ buffer in RAM │
+ └───────┬───────┘
+         ▼
+ ┌───────────────┐
+ │  DMA channel  │<── timer 0: 8 kHz
+ └───────┬───────┘
+         ▼
+ ┌───────────────┐
+ │ PWM level, CC ├──> GP18
+ │ wrap 4095     │
+ └───────────────┘
+```
+
+**Given:**
+- $f_{sys}$ = 125 MHz; X and Y are 16-bit numbers; the timer register holds X in bits 31 to 16 and Y in bits 15 to 0
+- Playback at 8 kHz; PWM wrap 4,095, divider 1
+
+**Find:** X and Y for exactly 8 kHz and the register value, the PWM carrier frequency, and the rate you get at 44.1 kHz with X = 1.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **X and Y for 8 kHz.** $X / Y = 8{,}000 / 125{,}000{,}000 = 1 / 15{,}625$: X = 1, Y = 15,625, which fits in 16 bits and is exact. ✅
+
+2. **Register value.** $1 \times 65{,}536 + 15{,}625 = 81{,}161$ = 0x00013D09. ✅
+
+3. **PWM carrier.** $125{,}000{,}000 / 4{,}096 = 30.5$ kHz: about 3.8 PWM periods for each sample, and above hearing. ✅
+
+4. **44.1 kHz with X = 1.** $Y = 125{,}000{,}000 / 44{,}100 = 2{,}834.5$, so 2,834: $125{,}000{,}000 / 2{,}834 = 44{,}107$ Hz, 0.016 percent fast, which nobody hears. X = 15, Y = 42,517 gives 44,100.007 Hz if it must be closer. At this rate the 30.5 kHz carrier is slower than the samples, so lower the wrap to 1,023 (122 kHz) and shift each sample right by 2. ✅
+
+5. **The code.**
+
+   ```c
+   int ch = dma_claim_unused_channel(true);
+   dma_timer_set_fraction(0, 1, 15625);              /* 8 kHz */
+   dma_channel_config c = dma_channel_get_default_config(ch);
+   channel_config_set_transfer_data_size(&c, DMA_SIZE_16);
+   channel_config_set_read_increment(&c, true);
+   channel_config_set_write_increment(&c, false);
+   channel_config_set_dreq(&c, dma_get_timer_dreq(0));
+   dma_channel_configure(ch, &c, &pwm_hw->slice[slice].cc,
+                         buf, BUF_SIZE, true);
+   ```
+   A 16-bit write to the compare register lands in both halves, so output B gets the same level; it is not used. ✅
+
+6. **Answer and check.** <span data-check="15625" data-tol="0" data-label="Y for 8 kHz with X = 1" /> <span data-check="81161" data-tol="0.5" data-label="Timer register value (hex is fine)" /> <span data-check="30.5" data-unit="kHz" data-label="PWM carrier" /> <span data-check="44107" data-unit="Hz" data-tol="2" data-label="Rate at 44.1 kHz with X = 1" /> The timer counts the system clock, so playback stays at the right pitch whatever the CPU does meanwhile. ✅
+
+</Steps>
+
+</details>
 
 <EmbeddedProgrammingRpiPicoComments />
 
