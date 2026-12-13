@@ -1100,7 +1100,7 @@ To watch the board from anywhere, with history, alerts and a control screen, sen
 - TLS on port 8883, checked against the ISRG Root X1 certificate. Download it in DER form from letsencrypt.org/certificates (`isrg-root-x1.der`) and copy it to the board with `mpremote cp isrg-root-x1.der :`.
 - The Device ID is the client ID and the user name, and the token is the password.
 - Readings go to `d/<device id>/t` as one JSON object, at most one per data interval you set on the device page.
-- Commands you add on the device page (for example a colour or a pattern) arrive on `d/<device id>/c` as `{"command": ..., "value": ..., "session": ...}`. The board answers on `d/<device id>/k/<session>`, so the dashboard can show that the command ran.
+- Commands you add on the device page (for example a **Choice** command named `pattern`, with one option per pattern) arrive on `d/<device id>/c` as `{"command": ..., "value": ..., "session": ...}`. The board answers on `d/<device id>/k/<session>`, so the dashboard can show that the command ran.
 
 ```python title="mqtt_siliconwit.py"
 import ssl
